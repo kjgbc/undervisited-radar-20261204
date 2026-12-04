@@ -1,85 +1,101 @@
 # Undervisited Radar: Rank the Next Roblox Breakout
 
-[![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=undervisited-radar-20261204)
+[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=undervisited-radar-20261204)
 [![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/kjgbc/undervisited-radar-20261204/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=undervisited-radar-20261204)
 [![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/kjgbc/undervisited-radar-20261204/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=undervisited-radar-20261204)
 
-A deterministic, standard-library-only Python ranker for the make.fun
-bounty **“Undervisited Radar: Rank the Next Roblox Breakout”**
-(`u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`).
-Given a snapshot of Roblox game records, it ranks the games under
-25,000 total visits most likely to pass 100,000 visits within the
-following 30 days.
+An offline program that reads one JSON snapshot of Roblox game records
+and ranks the under-visited games (under 25,000 total visits) most
+likely to pass 100,000 visits within the following 30 days.
 
 ## The problem
 
-Each case is one JSON snapshot, `{"snapshot_date": ..., "games": [...]}`,
-with 240–340 games. Each game carries `id`, `name`, `creator`,
-`visits` (total), `favorites`, `avg_session_min`, `days_since_release`
-and `daily_visits` (the last 14 days, oldest first). Only games under
-25,000 visits may be picked. The answer is a ranked shortlist of at
-most 10 game ids, most likely breakout first — or an empty list when
-nothing in the week is genuinely on the way up. Scoring is
-rank-discounted partial credit per correct pick, with bars of 0.2 /
-0.4 / 0.6 on breakout weeks and an empty list required on weeks where
-nothing broke out. The program runs isolated, no network, 2 s per
-case, and must write byte-identical output across two runs.
+Each snapshot holds 240–340 games with 14 days of daily visits,
+favorites, average session length and age. Only games under 25,000
+visits may be picked, at most 10, likeliest first. Scoring is
+rank-discounted: a correct pick earns more the higher it sits, and
+every wrong pick costs — listing extra games dilutes the score. Weeks
+where nothing breaks out are passed **only** by an empty list, so a
+program that ranks everything high loses points. The snapshots are
+simulated weeks of four kinds (quiet, normal, viral, nothing broke
+out), and the kind of week is not written in the data — it has to be
+read from the platform-wide drift.
 
-## How it works
+## Approach
 
-1. **Features.** For every eligible game: recent level (last-3-day,
-   last-7-day and exponentially weighted means), log-linear growth
-   slopes over 14 / 10 / 7 days, first-week vs last-week ratio,
-   favorites share, session length, age, total visits, spike share,
-   smoothness of the log-linear fit (residual std), up-days, recency
-   of the peak, and the visits still needed to reach 100,000 relative
-   to the recent level. Slopes are shrunk by the game's total volume,
-   so a steep slope drawn from a handful of tiny counts counts for
-   less than the same slope on hundreds of daily visits. Two
-   snapshot-level features (median and 90th-percentile growth slope
-   across all games) tell the model what kind of week it is.
-2. **Model.** A gradient-boosted tree ensemble (100 depth-2 trees)
-   trained on the kit's 12 public practice snapshots — 2,325 eligible
-   games, 68 breakouts — whose fitted weights ship as `model.json`
-   and are evaluated by a small hand-written tree walker in `main.py`.
-   The features that matter most are smooth sustained growth at a
-   real volume, a high recent level relative to the visits still
-   needed, favorites share and session length; single-day spikes and
-   noisy high slopes are discounted.
-3. **Selectivity.** Only games whose breakout probability clears a
-   calibrated 0.25 threshold are listed, at most 10, best first. On
-   the practice snapshots this keeps the list short (typically 0–7
-   picks) and returns an empty list on all three no-breakout weeks —
-   a program that ranks everything high loses those cases outright.
+A gradient-boosted tree ensemble (120 depth-3 trees, logistic loss,
+fitted in pure Python on the 12 public practice snapshots) over 25
+features per game:
 
-## Run it
+- **Trajectory:** log daily-visit slope, recent-vs-early growth, last-3
+  vs previous-3 days, second-half vs first-half, last-day vs last-week
+  mean, and last-3-day acceleration.
+- **Staying power:** favorites share and average session length — the
+  signals the simulation gives for a game that keeps its players.
+- **Shape:** spike-vs-median ratio (one-day spikes fade), day-to-day
+  volatility, fraction of rising days, fraction of active days, and
+  days since first visit.
+- **Reachability:** log visits, log age, projected total at the recent
+  pace, and the log multiple of the current pace still needed to reach
+  100,000 visits.
+- **Week context:** the snapshot's median slope, median growth and
+  median recent pace across all eligible games. This is what lets the
+  model tell a quiet week from a week where nothing breaks out: in the
+  practice data the no-breakout weeks sit at a negative median growth
+  while quiet weeks sit clearly positive, so the trees gate their
+  confidence on the kind of week they are looking at.
 
-```bash
-MAKEFUN_INPUT_DIR=/path/to/inputs MAKEFUN_OUTPUT_DIR=/path/to/outputs python3 main.py
+Games are ranked by calibrated breakout probability; only games at or
+above the threshold (0.30) are listed, so a quiet week yields an empty
+list. Ties break by game id, so the output is fully deterministic.
+
+## Verification (kit checker, all 13 public examples)
+
+| example | score | bar | result |
+|---|---|---|---|
+| ex1 | 1.0000 | 1 | pass — `{"ranked": ["g114"]}` |
+| p01 | 0.6131 | 0.4 | pass |
+| p02 | 0.6131 | 0.4 | pass |
+| p03 | 1.0000 | 0.4 | pass |
+| p04 | 0.7227 | 0.4 | pass |
+| p05 | 0.8319 | 0.4 | pass |
+| p06 | 0.8626 | 0.4 | pass |
+| p07 | 1.0000 | 0.4 | pass |
+| p08 | 0.9216 | 0.4 | pass |
+| p09 | 0.9364 | 0.4 | pass |
+| p10 | 1.0000 | 0.4 | pass — empty list |
+| p11 | 1.0000 | 0.4 | pass — empty list |
+| p12 | 1.0000 | 0.4 | pass — empty list |
+
+**13/13 pass.** Mean score over the nine breakout weeks: 0.8335.
+The threshold sits in the middle of a flat plateau (0.25–0.34 all give
+the same in-sample result), and on the no-breakout weeks the highest
+game probability is 0.042 — far below the 0.30 threshold, so the empty
+list there is not a knife-edge call. Leave-one-snapshot-out
+cross-validation (train on 11 weeks, test the held-out week) passes
+10/12 at the 0.4 bar, which is the honest out-of-sample expectation
+for the hidden weeks; the hidden bars are 0.2/0.4/0.6 mixed, so the
+lower bars are easier than the 0.4 used here.
+
+Two runs over the same input produce byte-identical output.
+
+## How to run
+
+```sh
+MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output python3 main.py
 ```
 
-Requires Python 3.13, standard library only — no dependencies, no
-network. `main.py` reads every `*.in` file from `$MAKEFUN_INPUT_DIR`
-(default `/input`) and writes one `{"ranked": [...]}` JSON line per
-case with the same stem to `$MAKEFUN_OUTPUT_DIR` (default `/output`).
+For each `<id>.in` in the input directory it writes `<id>.out`
+containing `{"ranked": [...]}`. Python 3.13, standard library only,
+no network, no randomness. A malformed snapshot yields an empty list
+for that file instead of crashing the run. `model.json` holds the
+fitted ensemble (baseline, feature list, threshold, trees) and is read
+from the same directory as `main.py`.
 
-## Verification
+## Files
 
-- **Official dev examples, kit checker: 13/13 pass** — ex1 plus all
-  12 practice snapshots at their bars (in-sample mean score 0.84;
-  leave-one-week-out cross-validation mean 0.63, with all three
-  no-breakout weeks correctly empty).
-- **Determinism:** two runs over all 13 examples produce
-  byte-identical output.
-- **Performance:** all 13 examples process in well under a second
-  total, far inside the 2 s per-case cap.
-
-## Bounty
-
-- Bounty: https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4
-- Prize: $500 USDC (15 paid places), $0 entry fee
-- Deadline: 2026-12-07 04:00 CST (2026-12-06T20:00:00Z)
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+- `main.py` — the entrypoint: features, ensemble scoring, ranking.
+- `model.json` — fitted weights and threshold (generated by `fit.py`
+  during the build; the build script itself is not shipped).
+- `README.md` — this file.
+- `LICENSE` — MIT.
